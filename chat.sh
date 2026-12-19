@@ -6,18 +6,48 @@
 # Uso:
 #   export ANTHROPIC_API_KEY="tu-clave"
 #   ./chat.sh
+#   ./chat.sh -m claude-sonnet-5-5 -g mi-chat.md
+#
+# Opciones:
+#   -m MODELO    modelo a usar (también: variable CLAUDE_MODEL).
+#                Por defecto: claude-opus-5-5.
+#   -g ARCHIVO   guarda la conversación en ARCHIVO después de cada respuesta.
+#
 # Comandos dentro del chat:
-#   /nuevo   empieza una conversación nueva
-#   /salir   termina (también Ctrl+D)
+#   /guardar [ARCHIVO]  guarda la conversación ahora
+#                       (sin nombre: chat-AAAAMMDD-HHMMSS.md)
+#   /nuevo              empieza una conversación nueva
+#   /salir              termina (también Ctrl+D)
 
 set -uo pipefail
+
+MODEL="${CLAUDE_MODEL:-claude-opus-5-5}"
+autosave=""
+
+while getopts ":m:g:h" opt; do
+  case "$opt" in
+    m) MODEL="$OPTARG" ;;
+    g) autosave="$OPTARG" ;;
+    h) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    :) echo "Error: -$OPTARG necesita un valor." >&2; exit 1 ;;
+    *) echo "Error: opción desconocida -$OPTARG (usa -h para ver la ayuda)." >&2; exit 1 ;;
+  esac
+done
 
 if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
   echo "Error: define ANTHROPIC_API_KEY primero." >&2
   exit 1
 fi
 
-MODEL="claude-opus-5-5"
+# El respaldo automático solo existe en algunos modelos; en los demás
+# la API rechazaría la solicitud, así que solo se pide donde funciona.
+case "$MODEL" in
+  claude-opus-5-5|claude-opus-5|claude-fable-5-2|claude-fable-5-1|claude-sonnet-5-5) fallback=true ;;
+  *) fallback=false ;;
+esac
+beta_header=()
+$fallback && beta_header=(-H "anthropic-beta: server-side-fallback-2026-07-01")
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 history="$tmp/history.json"   # la conversación completa
@@ -40,7 +70,23 @@ reduce inputs as $e ({blocks: [], stop: null, err: null};
   elif $e.type == "error" then .err = $e.error.message
   else . end)'
 
-echo "Chat con Claude ($MODEL). Escribe /nuevo para reiniciar o /salir para terminar."
+# Escribe la conversación como texto legible (Markdown). Solo guarda el
+# texto: los bloques internos de razonamiento no se incluyen.
+guardar() {
+  local archivo="$1"
+  {
+    echo "# Chat con Claude ($MODEL)"
+    echo
+    echo "_Guardado el $(date '+%Y-%m-%d %H:%M')_"
+    jq -r '.[] |
+      if .role == "user" then "\n## Tú\n\n" + .content
+      else "\n## Claude\n\n" + ([.content[] | select(.type == "text") | .text] | join("\n\n"))
+      end' "$history"
+  } > "$archivo"
+}
+
+echo "Chat con Claude ($MODEL). Escribe /guardar, /nuevo o /salir."
+[ -n "$autosave" ] && echo "(La conversación se guarda en $autosave)"
 
 while true; do
   printf '\nTú: '
@@ -49,18 +95,26 @@ while true; do
     "") continue ;;
     /salir) break ;;
     /nuevo) echo '[]' > "$history"; echo "(Conversación nueva)"; continue ;;
+    /guardar|/guardar\ *)
+      if [ "$(jq 'length' "$history")" -eq 0 ]; then
+        echo "(Todavía no hay nada que guardar.)"; continue
+      fi
+      archivo="${pregunta#/guardar}"; archivo="${archivo# }"
+      [ -z "$archivo" ] && archivo="chat-$(date '+%Y%m%d-%H%M%S').md"
+      if guardar "$archivo" 2>/dev/null; then echo "(Guardado en $archivo)"
+      else echo "No se pudo guardar en $archivo." >&2; fi
+      continue ;;
   esac
 
   # Agrega el mensaje del usuario al historial
   jq --arg q "$pregunta" '. + [{role: "user", content: $q}]' "$history" > "$tmp/h" && mv "$tmp/h" "$history"
 
-  body=$(jq -n --arg model "$MODEL" --slurpfile msgs "$history" '{
+  body=$(jq -n --arg model "$MODEL" --argjson fb "$fallback" --slurpfile msgs "$history" '{
     model: $model,
     max_tokens: 64000,
     stream: true,
-    fallbacks: "default",
     messages: $msgs[0]
-  }')
+  } + (if $fb then {fallbacks: "default"} else {} end)')
 
   printf '\nClaude: '
   # tee guarda los eventos; sed+jq imprimen el texto a medida que llega.
@@ -68,7 +122,7 @@ while true; do
     -H "Content-Type: application/json" \
     -H "x-api-key: $ANTHROPIC_API_KEY" \
     -H "anthropic-version: 2026-10-21" \
-    -H "anthropic-beta: server-side-fallback-2026-07-01" \
+    ${beta_header[@]+"${beta_header[@]}"} \
     -d "$body" \
     | tee "$raw" \
     | sed -un 's/^data: //p' \
@@ -100,4 +154,8 @@ while true; do
   echo "$result" | jq '.blocks' > "$tmp/blocks.json"
   jq --slurpfile b "$tmp/blocks.json" '. + [{role: "assistant", content: $b[0]}]' "$history" > "$tmp/h" \
     && mv "$tmp/h" "$history"
+
+  if [ -n "$autosave" ] && ! guardar "$autosave" 2>/dev/null; then
+    echo "No se pudo guardar en $autosave." >&2
+  fi
 done

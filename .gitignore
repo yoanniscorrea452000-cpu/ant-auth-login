@@ -1,0 +1,6 @@
+# Conversaciones guardadas con /guardar: pueden tener información privada.
+chat-*.md
+
+# Variables de entorno y claves
+.env
+.env.*

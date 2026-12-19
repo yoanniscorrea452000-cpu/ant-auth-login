@@ -4,3 +4,7 @@ chat-*.md
 # Variables de entorno y claves
 .env
 .env.*
+
+# Ruby: gemas instaladas localmente
+vendor/
+.bundle/
